@@ -36,7 +36,7 @@ CACHE_TTL = 60
 HISTORY_LIMIT = 10
 
 # Шаг кнопок подстройки на карточке результата (фиксированный, не в процентах)
-LOT_STEP = 0.1
+LOT_STEP = 0.01
 RATE_STEP = 0.1
 STEPS = {"lot": LOT_STEP, "rate": RATE_STEP}
 
