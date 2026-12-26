@@ -27,7 +27,6 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GRAM_COIN_ID = os.getenv("GRAM_COIN_ID", "gram")
 DB_PATH = Path(os.getenv("DB_PATH", "users.json"))
@@ -37,7 +36,7 @@ CACHE_TTL = 60
 HISTORY_LIMIT = 10
 
 # Шаг кнопок подстройки на карточке результата (фиксированный, не в процентах)
-LOT_STEP = 0.01
+LOT_STEP = 0.1
 RATE_STEP = 0.1
 STEPS = {"lot": LOT_STEP, "rate": RATE_STEP}
 
@@ -79,6 +78,9 @@ SETTING_FIELDS = {
         Field("gram_fee", "➖", "Вычет GRAM (сетевая комиссия)", "Вычет GRAM", "GRAM", 0.15, None, True),
         Field("roblox_share", "🎮", "Доля после налога Roblox", "Доля Roblox", "%", 70.0, 100, False),
         Field("withdraw_fee", "💸", "Комиссия вывода FunPay", "Вывод FP", "%", 3.0, 100, True),
+        # Насколько цена у покупателя выше, чем та, что получает продавец
+        # (комиссия FunPay + платёжной системы). Сверьте с реальным лотом.
+        Field("buyer_markup", "🛒", "Наценка для покупателя (FunPay + платёжка)", "Наценка покупателю", "%", 9.0, 100, True),
     )
 }
 
@@ -114,6 +116,8 @@ def get_user(uid: int) -> dict:
     for k, f in SETTING_FIELDS.items():
         settings.setdefault(k, f.default)
     u.setdefault("history", [])
+    # Как трактуется введённая цена лота: "seller" — вы получаете, "buyer" — видит покупатель
+    u.setdefault("lot_basis", "seller")
     return u
 
 
@@ -162,6 +166,26 @@ def missing_fields(u: dict) -> list[str]:
     return [f.short for f in VALUE_FIELDS.values() if u["values"][f.key] is None]
 
 
+def basis_label(u: dict) -> str:
+    return "цена покупателя" if u["lot_basis"] == "buyer" else "вы получаете"
+
+
+def toggle_basis(u: dict) -> None:
+    """Переключает, чем считается введённая цена лота.
+    Число пересчитывается так, чтобы экономика расчёта не менялась."""
+    markup = 1 + u["settings"]["buyer_markup"] / 100
+    lot = u["values"]["lot"]
+    if u["lot_basis"] == "seller":
+        u["lot_basis"] = "buyer"
+        if lot is not None:
+            u["values"]["lot"] = round(lot * markup, 6)
+    else:
+        u["lot_basis"] = "seller"
+        if lot is not None:
+            u["values"]["lot"] = round(lot / markup, 6)
+    save_db()
+
+
 # ───────────────────────── Курс и расчёт ─────────────────────────
 
 async def get_gram_usd_price(force: bool = False) -> tuple[float, float]:
@@ -184,8 +208,10 @@ async def get_gram_usd_price(force: bool = False) -> tuple[float, float]:
     return price, now
 
 
-def calculate(v: dict, s: dict, gram_usd: float) -> dict:
-    """Та же формула, что была в исходном боте, но параметры берутся из настроек."""
+def calculate(v: dict, s: dict, gram_usd: float, basis: str = "seller") -> dict:
+    """Та же формула, что была в исходном боте, но параметры берутся из настроек.
+    basis: "seller" — введённая цена лота это то, что вы получаете,
+           "buyer"  — это цена, которую видит покупатель."""
     gram_amount = v["rub"] / v["gram_price"] - s["gram_fee"]
     if gram_amount <= 0:
         raise ValueError("Баланса не хватает даже на сетевую комиссию GRAM.")
@@ -193,7 +219,10 @@ def calculate(v: dict, s: dict, gram_usd: float) -> dict:
     usd_gross = gram_amount * gram_usd
     usd_net = usd_gross * (1 - s["commission"] / 100)
     robux = usd_net / v["rate"] * (s["roblox_share"] / 100) * 1000
-    revenue = robux * v["lot"]
+    markup = 1 + s["buyer_markup"] / 100
+    seller_lot = v["lot"] / markup if basis == "buyer" else v["lot"]
+    buyer_lot = seller_lot * markup
+    revenue = robux * seller_lot
     margin = revenue - v["rub"]
     payout = margin * (1 - s["withdraw_fee"] / 100)
 
@@ -206,7 +235,11 @@ def calculate(v: dict, s: dict, gram_usd: float) -> dict:
         "margin": margin,
         "roi": margin / v["rub"] * 100,
         "payout": payout,
+        "seller_lot": seller_lot,
+        "buyer_lot": buyer_lot,
+        "buyer_total": robux * buyer_lot,
         "breakeven": v["rub"] / robux,
+        "breakeven_buyer": v["rub"] / robux * markup,
     }
 
 
@@ -216,7 +249,8 @@ def panel_view(u: dict) -> tuple[str, InlineKeyboardMarkup]:
     v = u["values"]
     lines = ["🧮 <b>GRAM → RBX → FunPay</b>", ""]
     for f in VALUE_FIELDS.values():
-        lines.append(f"{f.emoji} {f.title}: <b>{show(v[f.key], f.unit)}</b>")
+        tag = f" <i>({basis_label(u)})</i>" if f.key == "lot" else ""
+        lines.append(f"{f.emoji} {f.title}: <b>{show(v[f.key], f.unit)}</b>{tag}")
     lines.append("")
     miss = missing_fields(u)
     if miss:
@@ -232,6 +266,7 @@ def panel_view(u: dict) -> tuple[str, InlineKeyboardMarkup]:
             rows.append(pair)
             pair = []
     rows += [
+        [btn(f"🔀 Лот = {basis_label(u)}", "basis")],
         [btn("▶️ Рассчитать", "calc")],
         [btn("⚙️ Настройки", "nav:settings"), btn("📜 История", "nav:history")],
         [btn("🧹 Сбросить данные", "reset")],
@@ -280,6 +315,8 @@ def keypad_view(u: dict, edit: dict, error: str | None = None) -> tuple[str, Inl
         f"Сейчас: <b>{show(store[f.key], f.unit)}</b>\n"
         f"Ввод: <code>{edit['buf'] or '…'}</code> {f.unit}"
     )
+    if f.key == "lot":
+        text += f"\nТип цены: <b>{basis_label(u)}</b>"
     if error:
         text += f"\n\n⚠️ {error}"
     text += "\n\n<i>Жмите цифры или просто отправьте число сообщением.</i>"
@@ -303,7 +340,7 @@ def result_view(u: dict, res: dict, rate_ts: float) -> tuple[str, InlineKeyboard
     text = (
         "📊 <b>Результат расчёта</b>\n"
         f"<i>💰 {fmt_in(v['rub'])} ₽ · 🪙 {fmt_in(v['gram_price'])} ₽ · "
-        f"🏷 {fmt_in(v['lot'])} · 📈 {fmt_in(v['rate'])}</i>\n\n"
+        f"🏷 {fmt_in(v['lot'])} ({basis_label(u)}) · 📈 {fmt_in(v['rate'])}</i>\n\n"
         "<b>1️⃣ Покупка GRAM</b>\n"
         f"Курс GRAM: <b>{fmt(res['gram_usd'], 4)} $</b>\n"
         f"Купить: <b>{fmt(res['gram_amount'], 4)} GRAM</b>\n\n"
@@ -311,10 +348,15 @@ def result_view(u: dict, res: dict, rate_ts: float) -> tuple[str, InlineKeyboard
         f"Баланс RBX: <b>{fmt(res['usd_net'])} $</b>\n"
         f"Робуксы к продаже: <b>{fmt(res['robux'])} R$</b>\n\n"
         "<b>3️⃣ Продажа на FunPay</b>\n"
-        f"По {fmt_in(v['lot'])} ₽/R$: <b>{fmt(res['revenue'])} ₽</b>\n"
+        f"👤 Вы получаете: <b>{fmt(res['seller_lot'], 4)} ₽/R$</b> → <b>{fmt(res['revenue'])} ₽</b>\n"
+        f"🛒 Покупатель видит: <b>{fmt(res['buyer_lot'], 4)} ₽/R$</b> "
+        f"(<b>{fmt(res['buyer_lot'] * 1000)} ₽</b> за 1000 R$)\n"
+        f"🛒 Покупатель заплатит за всё: <b>{fmt(res['buyer_total'])} ₽</b>\n"
         f"{icon} Маржа: <b>{fmt(res['margin'], 2, True)} ₽</b> ({fmt(res['roi'], 1, True)}%)\n"
         f"💸 Вывод: <b>{fmt(res['payout'], 2, True)} ₽</b>\n\n"
-        f"⚖️ Безубыток: лот от <b>{fmt(res['breakeven'], 4)} ₽/R$</b>\n"
+        f"⚖️ Безубыток: вы получаете от <b>{fmt(res['breakeven'], 4)}</b>, "
+        f"в лоте у покупателя от <b>{fmt(res['breakeven_buyer'], 4)} ₽/R$</b> "
+        f"({fmt(res['breakeven_buyer'] * 1000)} ₽ за 1000 R$)\n"
         f"🕒 Курс GRAM обновлён в {when}"
     )
     rows = [
@@ -326,6 +368,7 @@ def result_view(u: dict, res: dict, rate_ts: float) -> tuple[str, InlineKeyboard
             btn(f"📈 Rate −{fmt_in(RATE_STEP)}", "r:adj:rate:-1"),
             btn(f"📈 Rate +{fmt_in(RATE_STEP)}", "r:adj:rate:1"),
         ],
+        [btn(f"🔀 Лот = {basis_label(u)}", "r:basis")],
         [btn("🔄 Обновить курс", "r:refresh"), btn("✏️ Изменить данные", "r:edit")],
     ]
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
@@ -550,7 +593,7 @@ async def on_calc(cb: CallbackQuery):
         return
 
     try:
-        res = calculate(u["values"], u["settings"], gram_usd)
+        res = calculate(u["values"], u["settings"], gram_usd, u["lot_basis"])
     except ValueError as e:
         await cb.message.answer(f"⚠️ {e}")
         return
@@ -576,7 +619,7 @@ async def refresh_result(cb: CallbackQuery, force: bool = False) -> None:
         return
     try:
         gram_usd, ts = await get_gram_usd_price(force=force)
-        res = calculate(u["values"], u["settings"], gram_usd)
+        res = calculate(u["values"], u["settings"], gram_usd, u["lot_basis"])
     except ValueError as e:
         await cb.answer(str(e), show_alert=True)
         return
@@ -611,6 +654,23 @@ async def on_adjust(cb: CallbackQuery):
 @dp.callback_query(F.data == "r:refresh")
 async def on_refresh(cb: CallbackQuery):
     await refresh_result(cb, force=True)
+
+
+@dp.callback_query(F.data == "r:basis")
+async def on_basis_result(cb: CallbackQuery):
+    """Переключение «вы получаете / цена покупателя» прямо на карточке результата."""
+    toggle_basis(get_user(cb.from_user.id))
+    await refresh_result(cb)
+
+
+@dp.callback_query(F.data == "basis")
+async def on_basis_panel(cb: CallbackQuery):
+    uid = cb.from_user.id
+    touch(uid, cb.message)
+    u = get_user(uid)
+    toggle_basis(u)
+    await cb.answer(f"Лот теперь: {basis_label(u)}")
+    await show_in_panel(cb.bot, uid, panel_view(u))
 
 
 @dp.callback_query(F.data == "r:edit")
